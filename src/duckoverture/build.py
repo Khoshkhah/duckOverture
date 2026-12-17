@@ -16,14 +16,40 @@ stays a faithful mirror and can be re-derived from without re-downloading.
 from __future__ import annotations
 
 import json
+import re
 import time
+import urllib.request
 from pathlib import Path
 
 import duckdb
 
 from .schema import OvertureType, resolve
 
-DEFAULT_RELEASE = "2026-07-22.0"
+DEFAULT_RELEASE = "2026-11-18.0"
+
+# Overture keeps only its last few releases on S3. On 2026-12-16 the bucket held 2026-10-21.0,
+# 2026-11-18.0 and 2026-12-16.0; 2026-07-22.0, the old default, was gone, and every type then
+# failed with "No files found". So check the release before reading anything.
+RELEASES_URL = ("https://overturemaps-us-west-2.s3.amazonaws.com/"
+                "?list-type=2&prefix=release/&delimiter=/")
+
+
+def _parse_releases(listing_xml: str) -> list[str]:
+    """Release names from an S3 ListObjectsV2 response, sorted oldest first."""
+    return sorted(re.findall(r"<Prefix>release/([^/<]+)/</Prefix>", listing_xml))
+
+
+def available_releases(timeout: float = 30) -> list[str] | None:
+    """The releases on S3 now, or None if the listing cannot be read (offline, S3 down).
+
+    None means "unknown", not "none": the build then goes on, and a missing release still shows
+    up as failed types.
+    """
+    try:
+        with urllib.request.urlopen(RELEASES_URL, timeout=timeout) as r:
+            return _parse_releases(r.read().decode())
+    except OSError:
+        return None
 
 
 def _connect(out: Path) -> duckdb.DuckDBPyConnection:
@@ -76,9 +102,19 @@ def build_type(con, t: OvertureType, release: str, bbox: tuple[float, ...],
 
 def build(boundary: Path, output: Path, release: str = DEFAULT_RELEASE,
           types: list[str] | None = None, clip: bool = True, log=print) -> dict[str, int]:
-    """Extract every requested Overture type inside `boundary` into `output`."""
+    """Extract every requested Overture type inside `boundary` into `output`.
+
+    Raises ValueError if `release` is not on S3, before anything is written. Raises RuntimeError
+    if every type fails: a new output file is then deleted, and an existing one keeps its tables
+    and its `_meta`. If only some types fail, the file is kept and their row count is -1.
+    """
     selected = resolve(types)
+    releases = available_releases()
+    if releases is not None and release not in releases:
+        raise ValueError(f"Overture release {release} is not on S3 (Overture keeps only recent "
+                         f"releases). Available: {', '.join(releases) or 'none listed'}")
     output = Path(output)
+    existed = output.exists()
     output.parent.mkdir(parents=True, exist_ok=True)
     con = _connect(output)
     bbox = _load_boundary(con, boundary)
@@ -96,12 +132,20 @@ def build(boundary: Path, output: Path, release: str = DEFAULT_RELEASE,
             stats[t.table] = -1
             log(f"  {t.table:34s} FAILED: {str(e).splitlines()[0][:90]}")
 
+    ok = sum(1 for v in stats.values() if v >= 0)
+    if ok == 0:
+        con.close()
+        if not existed:
+            output.unlink(missing_ok=True)
+            Path(f"{output}.wal").unlink(missing_ok=True)
+        raise RuntimeError(f"all {len(selected)} type(s) failed; "
+                           + (f"{output} left unchanged" if existed else "no file written"))
+
     # now() stays inside SQL: fetching a TIMESTAMPTZ into Python needs pytz, which we do not want
     # as a dependency for a metadata row.
     con.execute("CREATE OR REPLACE TABLE _meta AS SELECT ? AS release, ? AS boundary, "
                 "now()::VARCHAR AS built_at, ? AS clipped",
                 [release, str(Path(boundary).resolve()), clip])
     con.close()
-    ok = sum(1 for v in stats.values() if v >= 0)
     log(f"wrote {output}  ({ok}/{len(selected)} types, {sum(v for v in stats.values() if v>0):,} rows)")
     return stats

@@ -32,7 +32,13 @@ def build_cmd(boundary: Path, output: Path, release: str, types, clip: bool) -> 
     Tables land as <theme>.<type>, holding rows exactly as Overture publishes them — nested
     structs intact. Run `duckoverture flatten` afterwards for scalar convenience columns.
     """
-    build(boundary, output, release=release, types=list(types) or None, clip=clip)
+    try:
+        stats = build(boundary, output, release=release, types=list(types) or None, clip=clip)
+    except (ValueError, RuntimeError) as e:
+        raise click.ClickException(str(e)) from e
+    failed = [table for table, n in stats.items() if n < 0]
+    if failed:      # exit 1: a script must not mistake a partial extract for a complete one
+        raise click.ClickException(f"{len(failed)} type(s) failed: {', '.join(failed)}")
 
 
 @cli.command("flatten")

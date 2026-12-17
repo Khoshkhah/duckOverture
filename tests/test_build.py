@@ -4,6 +4,7 @@ The extraction itself is exercised by `tests/test_integration.py`, which is skip
 DUCKOVERTURE_NETWORK_TESTS=1 — pulling from S3 in CI is slow and flaky.
 """
 import json
+import re
 
 import pytest
 
@@ -82,3 +83,99 @@ def test_default_output_goes_to_viz_dir(tmp_path):
     assert default_output(tmp_path / "data" / "sodermalm.duckdb") == tmp_path / "viz" / "sodermalm.html"
     # a db anywhere else -> viz/ beside it
     assert default_output(tmp_path / "sodermalm.duckdb") == tmp_path / "viz" / "sodermalm.html"
+
+
+# --- release check and failure handling (offline: S3 listing and downloads are faked) ---------
+
+import duckdb
+from click.testing import CliRunner
+
+import importlib
+
+# `duckoverture.build` the attribute is the build() function (re-exported in __init__),
+# so `import duckoverture.build as b` gives the function, not the module.
+b = importlib.import_module("duckoverture.build")
+from duckoverture.cli import cli
+
+LISTING = """<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>
+<CommonPrefixes><Prefix>release/2026-11-18.0/</Prefix></CommonPrefixes>
+<CommonPrefixes><Prefix>release/2026-10-21.0/</Prefix></CommonPrefixes>
+<Prefix>release/</Prefix></ListBucketResult>"""
+
+
+@pytest.fixture
+def boundary(tmp_path):
+    p = tmp_path / "b.geojson"
+    p.write_text(json.dumps({"type": "Polygon",
+                             "coordinates": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]}))
+    return p
+
+
+def _fail(con, t, release, bbox, clip):
+    raise OSError(f'No files found that match the pattern "s3://.../{release}/..."')
+
+
+def _segment_only(con, t, release, bbox, clip):
+    if t.type != "segment":
+        _fail(con, t, release, bbox, clip)
+    con.execute(f"CREATE SCHEMA IF NOT EXISTS {t.theme}")
+    con.execute(f"CREATE OR REPLACE TABLE {t.table} AS SELECT 1 AS x")
+    return 1, 0.0
+
+
+def test_parse_releases_sorts_and_ignores_the_root_prefix():
+    assert b._parse_releases(LISTING) == ["2026-10-21.0", "2026-11-18.0"]
+
+
+def test_default_release_is_a_real_release_name():
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", b.DEFAULT_RELEASE)
+
+
+def test_missing_release_stops_before_writing(tmp_path, boundary, monkeypatch):
+    monkeypatch.setattr(b, "available_releases", lambda: b._parse_releases(LISTING))
+    out = tmp_path / "out.duckdb"
+    with pytest.raises(ValueError, match="2026-07-22.0 is not on S3.*2026-11-18.0"):
+        b.build(boundary, out, release="2026-07-22.0", types=["segment"], log=lambda *_: None)
+    assert not out.exists()
+
+
+def test_all_types_failed_writes_no_file(tmp_path, boundary, monkeypatch):
+    monkeypatch.setattr(b, "available_releases", lambda: None)   # listing unreadable
+    monkeypatch.setattr(b, "build_type", _fail)
+    out = tmp_path / "out.duckdb"
+    with pytest.raises(RuntimeError, match="no file written"):
+        b.build(boundary, out, types=["transportation"], log=lambda *_: None)
+    assert not out.exists()
+
+
+def test_all_types_failed_keeps_an_existing_file(tmp_path, boundary, monkeypatch):
+    out = tmp_path / "out.duckdb"
+    con = duckdb.connect(str(out))
+    con.execute("CREATE TABLE _meta AS SELECT 'old' AS release")
+    con.close()
+    monkeypatch.setattr(b, "available_releases", lambda: None)
+    monkeypatch.setattr(b, "build_type", _fail)
+    with pytest.raises(RuntimeError, match="left unchanged"):
+        b.build(boundary, out, types=["segment"], log=lambda *_: None)
+    con = duckdb.connect(str(out), read_only=True)
+    assert con.execute("SELECT release FROM _meta").fetchone() == ("old",)
+    con.close()
+
+
+def test_cli_exits_1_when_some_types_fail(tmp_path, boundary, monkeypatch):
+    monkeypatch.setattr(b, "available_releases", lambda: None)
+    monkeypatch.setattr(b, "build_type", _segment_only)
+    out = tmp_path / "out.duckdb"
+    res = CliRunner().invoke(cli, ["build", "-b", str(boundary), "-o", str(out),
+                                   "-t", "transportation"])
+    assert res.exit_code == 1
+    assert "1 type(s) failed: transportation.connector" in res.output
+    assert out.exists()                     # the type that worked is kept
+
+
+def test_cli_exits_1_on_missing_release(tmp_path, boundary, monkeypatch):
+    monkeypatch.setattr(b, "available_releases", lambda: b._parse_releases(LISTING))
+    res = CliRunner().invoke(cli, ["build", "-b", str(boundary), "-o",
+                                   str(tmp_path / "out.duckdb"), "-r", "2026-07-22.0"])
+    assert res.exit_code == 1
+    assert "Available: 2026-10-21.0, 2026-11-18.0" in res.output
