@@ -123,7 +123,7 @@ duckoverture types                      # list themes and types
 duckoverture build \
   -b boundary.geojson \                 # Feature, FeatureCollection or bare geometry
   -o area.duckdb \
-  -r 2026-07-22.0 \                     # pin a release (default: latest known)
+  -r 2026-11-18.0 \                     # pin a release; must still be on S3 (Overture keeps only recent ones)
   -t transportation -t buildings \      # themes or types, repeatable; default all 15
   --no-clip                             # bbox prefilter only, skip the exact clip (faster)
 ```
